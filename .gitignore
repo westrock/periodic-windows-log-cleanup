@@ -65,9 +65,11 @@ secrets.env
 # --------------------
 # XML handling:
 # ignore generic XML files but keep the repository's install.xml
+# and, MOST IMPORTANTLY, the TaskScheduler Install Script
 # --------------------
 *.xml
 !install.xml
+!Clean-LogsTask.xml
 
 # --------------------
 # Ensure project scripts/docs remain tracked

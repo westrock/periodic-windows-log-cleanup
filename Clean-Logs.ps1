@@ -3,6 +3,8 @@
   Backup and clean Windows logs (temp, CBS, WER, setup, Windows Update cache, Event Logs).
 
 .DESCRIPTION
+  - Auto-detects PowerShell 7 and relaunches itself under pwsh.exe
+  - Logs PowerShell version, user, and working directory
   - Backs up logs to a single root folder
   - Zips each backup
   - Prunes backups older than configurable retention (default 90 days)
@@ -35,7 +37,6 @@
 
 .PARAMETER ExcludeEventLogs
   Array of event log names to exclude from event log backup/cleanup.
-
 #>
 
 [CmdletBinding()]
@@ -54,11 +55,66 @@ param(
     [string[]]$ExcludeEventLogs = @()
 )
 
+# ============================================================
+#  AUTO-DETECT POWERSHELL 7 AND RELAUNCH IF NEEDED (PS5-SAFE)
+# ============================================================
+
+$IsPwsh = $PSVersionTable.PSEdition -eq 'Core'
+
+# PS5-safe way to detect pwsh.exe
+$PwshCmd = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+$PwshPath = $null
+if ($PwshCmd) {
+    $PwshPath = $PwshCmd.Source
+}
+
+if (-not $IsPwsh -and $PwshPath) {
+    Write-Host "Relaunching under PowerShell 7..."
+
+    $argsList = @(
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-File", "`"$PSCommandPath`"",
+        "-BackupRoot", "`"$BackupRoot`"",
+        "-RetentionDays", $RetentionDays
+    )
+
+    if ($DryRun)     { $argsList += "-DryRun" }
+    if ($ReportOnly) { $argsList += "-ReportOnly" }
+    if ($DebugMode)  { $argsList += "-DebugMode" }
+    if ($SanityFix)  { $argsList += "-SanityFix" }
+
+    if ($ExcludePaths.Count -gt 0) {
+        $argsList += "-ExcludePaths"
+        $argsList += $ExcludePaths
+    }
+
+    if ($ExcludeEventLogs.Count -gt 0) {
+        $argsList += "-ExcludeEventLogs"
+        $argsList += $ExcludeEventLogs
+    }
+
+    Start-Process -FilePath $PwshPath -ArgumentList $argsList -Wait
+    exit
+}
+
+# ============================================================
+#  STARTUP LOGGING
+# ============================================================
+
 $ErrorActionPreference = 'Stop'
 
-# ---------------------------
-# INITIAL SETUP & LOGGING
-# ---------------------------
+$UserName   = whoami
+$WorkingDir = Get-Location
+$PSVer      = $PSVersionTable.PSVersion.ToString()
+
+Write-Host "Running under PowerShell $PSVer"
+Write-Host "User: $UserName"
+Write-Host "Working Directory: $WorkingDir"
+
+# ============================================================
+#  INITIAL SETUP & LOGGING
+# ============================================================
 
 if (-not (Test-Path $BackupRoot)) {
     if ($DryRun -or $ReportOnly) {
@@ -86,7 +142,7 @@ function Write-Log {
     $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $line = "[$timestamp] [$Level] $Message"
     Write-Host $line
-    if (-not $DryRun -and -not $ReportOnly) {
+    if (($DebugMode) -or (-not $DryRun -and -not $ReportOnly)) {
         Add-Content -Path $LogFile -Value $line
     }
 }
@@ -96,25 +152,31 @@ function Write-DebugInfo {
 
     if (-not $DebugMode) { return }
 
-    # Normalize ErrorRecord → Exception
     if ($ex -is [System.Management.Automation.ErrorRecord]) {
         $exception = $ex.Exception
     } else {
         $exception = $ex
     }
 
-    $line  = $exception.InvocationInfo.ScriptLineNumber
-    $stack = $exception.ScriptStackTrace
-    $msg   = $exception.Message
-    $type  = $exception.GetType().FullName
+    $line = if ($exception.InvocationInfo) {
+        $exception.InvocationInfo.ScriptLineNumber
+    } else {
+        "<no line info>"
+    }
+
+    $stack = if ($exception.ScriptStackTrace) {
+        $exception.ScriptStackTrace
+    } else {
+        "<no stack trace>"
+    }
 
     Write-Log "[DEBUG] Error at line $line" "DEBUG"
     Write-Log "[DEBUG] Call stack: $stack" "DEBUG"
-    Write-Log "[DEBUG] Exception type: $type" "DEBUG"
-    Write-Log "[DEBUG] Message: $msg" "DEBUG"
+    Write-Log "[DEBUG] Exception type: $($exception.GetType().FullName)" "DEBUG"
+    Write-Log "[DEBUG] Message: $($exception.Message)" "DEBUG"
 }
 
-Write-Log "=== Log cleanup started. DryRun=$DryRun, ReportOnly=$ReportOnly, DebugMode=$DebugMode, RetentionDays=$RetentionDays ==="
+Write-Log "=== Log cleanup started. PSVersion=$PSVer, User=$UserName, CWD=$WorkingDir, DryRun=$DryRun, ReportOnly=$ReportOnly, DebugMode=$DebugMode, RetentionDays=$RetentionDays, LogFile=$LogFile ==="
 
 # ---------------------------
 # HELPER FUNCTIONS
@@ -174,8 +236,12 @@ function Compress-And-RemoveFile {
         }
     }
     catch {
-        Write-Log ("Failed to process file {0}: {1}" -f $File.FullName, $_) "ERROR"
-        Write-DebugInfo $_
+        if ($_.Exception -is [System.IO.IOException] -and $_.Exception.Message -like '*being used by another process*') {
+            Write-Log ("Skipping locked file (in use by another process): {0}" -f $File.FullName) "WARN"
+        } else {
+            Write-Log ("Failed to process file {0}: {1}" -f $File.FullName, $_) "ERROR"
+            Write-DebugInfo $_
+        }
     }
 }
 
